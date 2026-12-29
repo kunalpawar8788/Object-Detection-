@@ -1,0 +1,11 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Model weights (downloaded on first run)
+*.pt
+
+# Saved by the script
+shot_*.jpg
+recording_*.mp4
