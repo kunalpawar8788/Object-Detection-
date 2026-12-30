@@ -150,9 +150,10 @@ def main():
                     name = f"recording_{datetime.now():%Y%m%d_%H%M%S}.mp4"
                     h, w = view.shape[:2]
                     # Uses the measured speed so playback is close to real time.
+                    # Whole numbers only: MP4 refuses some fractional speeds.
                     writer = cv2.VideoWriter(
                         name, cv2.VideoWriter_fourcc(*"mp4v"),
-                        max(fps, 1.0), (w, h))
+                        max(round(fps), 1), (w, h))
                     if writer.isOpened():
                         print(f"Recording to {name}")
                     else:

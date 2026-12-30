@@ -81,6 +81,15 @@ python webcam_yolo.py --video clip.mp4
 3. The script draws the boxes, labels, counts and speed.
 4. The frame is shown, and the loop repeats until you quit.
 
+## Tests
+
+```bash
+pip install pytest
+python -m pytest -v
+```
+
+No webcam is needed. Add `--run-model` to also check the real YOLO model.
+
 ## Troubleshooting
 
 - **Camera won't open:** close other apps using it, allow camera access in your
