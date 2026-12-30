@@ -11,11 +11,13 @@ is needed. One extra test uses the real model; run it with:
 
 import itertools
 import sys
+import time
 from types import SimpleNamespace
 
 import cv2
 import numpy as np
 import pytest
+import torch
 
 import webcam_yolo as app
 
@@ -47,8 +49,29 @@ class FakeCapture:
         self.released = True
 
 
+class FakeBoxes:
+    """Same columns as YOLO: x1, y1, x2, y2, [id,] confidence, class."""
+
+    def __init__(self, data):
+        self.cls = data[:, -1]
+        self.id = data[:, 4] if data.shape[1] == 7 else None
+        self.data = data
+
+
+class FakeResult:
+    def __init__(self, data, shape):
+        self.boxes = FakeBoxes(data)
+        self.orig_shape = shape
+
+    def update(self, boxes):
+        self.boxes = FakeBoxes(boxes)
+
+    def plot(self, img):
+        return img
+
+
 class FakeModel:
-    """Always 'detects' the class numbers in `found`."""
+    """Always 'detects' the class numbers in `found`, each with its own ID."""
 
     names = NAMES
 
@@ -56,30 +79,35 @@ class FakeModel:
         self.found = found
         self.calls = []
 
-    def predict(self, frame, **options):
+    def track(self, frame, **options):
         self.calls.append(options)
-        return [SimpleNamespace(
-            boxes=SimpleNamespace(cls=list(self.found)),
-            plot=lambda: frame.copy())]
+        rows = [[0, 0, 9, 9, i + 1, 0.8, c] for i, c in enumerate(self.found)]
+        data = torch.tensor(rows, dtype=torch.float32).reshape(-1, 7)
+        return [FakeResult(data, frame.shape[:2])]
 
 
 @pytest.fixture
 def run(monkeypatch, tmp_path):
-    """Run main() with fakes. `keys` are the keys pressed, one per loop."""
+    """Run main() with fakes. `keys` are the keys pressed, one per loop.
+
+    It acts as a video file unless webcam=True, so each frame is detected.
+    """
     monkeypatch.chdir(tmp_path)  # screenshots and recordings go here
 
     def start(*options, keys="", frames=3, found=(0, 0, 1), visible=1,
-              fps=10):
+              fps=10, webcam=False):
         cap, model = FakeCapture(frames), FakeModel(found)
         shown, texts, pressed = [], [], iter(keys)
         ticks = itertools.count()
+        if not webcam:
+            options = ("--video", "clip.mp4", *options)
         monkeypatch.setattr(app.time, "perf_counter",
                             lambda: next(ticks) / fps)
         monkeypatch.setattr(sys, "argv", ["webcam_yolo.py", *options])
         monkeypatch.setattr(app, "YOLO", lambda name: model)
         monkeypatch.setattr(app, "open_source", lambda args: cap)
         monkeypatch.setattr(app, "draw_text",
-                            lambda frame, text, y: texts.append(text))
+                            lambda frame, text, line: texts.append(text))
         monkeypatch.setattr(cv2, "imshow", lambda w, f: shown.append(f.copy()))
         # When the keys run out, 255 means "no key pressed".
         monkeypatch.setattr(cv2, "waitKey",
@@ -98,7 +126,8 @@ def run(monkeypatch, tmp_path):
 def test_default_options(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["webcam_yolo.py"])
     args = app.parse_args()
-    assert args.model == "yolov8n.pt"
+    assert args.model is None  # chosen to suit the computer
+    assert args.width == 800
     assert args.camera == 0
     assert args.conf == 0.4
     assert args.imgsz == 640
@@ -117,6 +146,14 @@ def test_custom_options(monkeypatch):
 
 def test_camera_must_be_a_number(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["webcam_yolo.py", "--camera", "front"])
+    with pytest.raises(SystemExit):
+        app.parse_args()
+
+
+@pytest.mark.parametrize("option, value", [
+    ("--conf", "1.5"), ("--conf", "-1"), ("--width", "10")])
+def test_out_of_range_options_are_refused(monkeypatch, option, value):
+    monkeypatch.setattr(sys, "argv", ["webcam_yolo.py", option, value])
     with pytest.raises(SystemExit):
         app.parse_args()
 
@@ -177,9 +214,76 @@ def test_source_that_will_not_open(monkeypatch, video, message):
 
 def test_draw_text_changes_the_picture():
     frame = np.full((60, 200, 3), 128, np.uint8)
-    app.draw_text(frame, "Hi", 30)
+    app.draw_text(frame, "Hi", 1)
     assert frame.max() > 200  # white text
     assert frame.min() < 50   # black outline
+
+
+@pytest.mark.parametrize("width, height", [(640, 360), (1920, 1080)])
+def test_fit_keeps_the_picture_shape(width, height):
+    frame = np.zeros((720, 1280, 3), np.uint8)
+    assert app.fit(frame, width).shape == (height, width, 3)
+
+
+# --- Object detector -------------------------------------------------------
+
+FRAME = np.zeros((120, 160, 3), np.uint8)
+
+
+def detector_with(monkeypatch, fake, **changes):
+    options = dict(model=None, conf=0.4, imgsz=640, device="cpu", only=None)
+    chosen = []
+    monkeypatch.setattr(app, "YOLO", lambda name: chosen.append(name) or fake)
+    detector = app.ObjectDetector(SimpleNamespace(**{**options, **changes}))
+    detector.chosen = chosen[0]
+    return detector
+
+
+@pytest.mark.parametrize("gpu, device, model, expected", [
+    (False, None, None, "yolov8s.pt"),
+    (True, None, None, "yolov8m.pt"),
+    (True, "cpu", None, "yolov8s.pt"),
+    (True, None, "yolov8n.pt", "yolov8n.pt")])
+def test_model_suits_the_computer(monkeypatch, gpu, device, model, expected):
+    monkeypatch.setattr(app.torch.cuda, "is_available", lambda: gpu)
+    detector = detector_with(monkeypatch, FakeModel(), device=device,
+                             model=model)
+    assert detector.chosen == expected
+
+
+def test_one_wrong_name_does_not_flicker(monkeypatch):
+    model = FakeModel(found=[1])
+    detector = detector_with(monkeypatch, model)
+    for _ in range(5):
+        detector.detect(FRAME)
+    model.found = [2]  # one bad frame
+    assert detector.detect(FRAME).boxes.cls.tolist() == [1]
+    for _ in range(app.VOTES):  # it really is something else
+        result = detector.detect(FRAME)
+    assert result.boxes.cls.tolist() == [2]
+
+
+def test_background_detection_and_stop(monkeypatch):
+    detector = detector_with(monkeypatch, FakeModel())
+    detector.start()
+    detector.submit(FRAME)
+    end = time.monotonic() + 5
+    while detector.result is None and time.monotonic() < end:
+        time.sleep(0.01)
+    detector.stop()
+    assert len(detector.result.boxes.cls) == 3
+    assert not detector.thread.is_alive()
+
+
+def test_background_error_is_reported(monkeypatch):
+    model = FakeModel()
+    monkeypatch.setattr(model, "track", lambda *a, **k: 1 / 0)
+    detector = detector_with(monkeypatch, model)
+    detector.start()
+    detector.submit(FRAME)
+    detector.thread.join(5)
+    with pytest.raises(ZeroDivisionError):
+        detector.submit(FRAME)
 
 
 # --- Main loop -------------------------------------------------------------
@@ -203,7 +307,7 @@ def test_speed_is_shown(run):
 
 
 def test_object_counts_are_shown(run):
-    assert "2 person, 1 bus" in run(frames=1).texts
+    assert "person: 2, bus: 1" in run(frames=1).texts
 
 
 def test_message_when_nothing_is_found(run):
@@ -227,6 +331,35 @@ def test_space_pauses_and_resumes(run):
     r = run(keys=" \xff \xffq", frames=10)
     assert len(r.model.calls) == 3
     assert len(r.shown) == 5
+
+
+def test_window_starts_at_chosen_width(run):
+    assert run("--width", "640", frames=1).shown[0].shape == (480, 640, 3)
+
+
+def test_plus_and_minus_change_window_size(run):
+    shown = run(keys="+--", frames=4).shown
+    assert [f.shape[1] for f in shown] == [800, 880, 800, 720]
+
+
+def test_window_size_has_limits(run):
+    assert run(keys="-" * 20, frames=21).shown[-1].shape[1] == app.MIN_WIDTH
+    assert run(keys="+" * 20, frames=21).shown[-1].shape[1] == app.MAX_WIDTH
+
+
+def test_v_switches_camera_view(run):
+    r = run(keys="v", frames=2, webcam=True)
+    assert r.cap.settings[cv2.CAP_PROP_FRAME_WIDTH] == 640
+    r = run(keys="vv", frames=3, webcam=True)
+    assert r.cap.settings[cv2.CAP_PROP_FRAME_WIDTH] == 1280
+
+
+def test_view_is_locked_while_recording(run):
+    assert run(keys="rv", frames=3, webcam=True).cap.settings == {}
+
+
+def test_webcam_shows_every_frame(run):
+    assert len(run(frames=6, webcam=True).shown) == 6
 
 
 def test_s_saves_a_screenshot(run):
@@ -264,13 +397,13 @@ def test_camera_is_released_after_an_error(monkeypatch, run):
     caps = []
 
     class BrokenModel(FakeModel):
-        def predict(self, frame, **options):
+        def track(self, frame, **options):
             raise RuntimeError("model failed")
 
     original = FakeCapture.release
     monkeypatch.setattr(FakeCapture, "release",
                         lambda self: caps.append(self) or original(self))
-    monkeypatch.setattr(FakeModel, "predict", BrokenModel.predict)
+    monkeypatch.setattr(FakeModel, "track", BrokenModel.track)
     with pytest.raises(RuntimeError):
         run(frames=1)
     assert caps and caps[0].released
@@ -282,9 +415,13 @@ def test_camera_is_released_after_an_error(monkeypatch, run):
 def test_real_model_finds_people_and_a_bus():
     from ultralytics.utils import ASSETS
 
-    model = app.YOLO("yolov8n.pt")
-    result = model.predict(cv2.imread(str(ASSETS / "bus.jpg")), conf=0.4,
-                           verbose=False)[0]
-    found = [model.names[int(c)] for c in result.boxes.cls]
+    detector = app.ObjectDetector(SimpleNamespace(
+        model="yolov8s.pt", conf=0.4, imgsz=640, device="cpu", only=None))
+    frame = cv2.imread(str(ASSETS / "bus.jpg"))
+    for _ in range(3):
+        result = detector.detect(frame)
+    found = [detector.model.names[int(c)] for c in result.boxes.cls]
     assert found.count("bus") == 1
     assert found.count("person") >= 3
+    assert result.boxes.id is None  # keeps labels short
+    assert result.plot(img=frame.copy()).shape == frame.shape
